@@ -4,8 +4,10 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from . import split_location
-from .normalize import normalize
+from ..climate_presets import PRESET_ALIASES, PRESET_NAMES
+from . import split_location, unsafe_for_fallback
+from .normalize import has_foreign_letters, normalize
+from .numbers import number
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,10 @@ def parse_capability(text: str) -> Capability | None:
         return Capability("time")
     if value in {"jaki dzisiaj dzien", "jaki dzis dzien", "jaka jest data", "jaka dzisiaj data"}:
         return Capability("date")
+    if value.startswith(("przelacz ", "ustaw wejscie ", "jakie wejscia ", "jakie wejscie ")):
+        if not has_foreign_letters(text) and not unsafe_for_fallback(value):
+            if inputs := _parse_media_inputs(value):
+                return inputs
     # No stripping of unknown suffixes or compound/negated commands.
     media_name = None
     media_match = re.fullmatch(r"(.+) na odtwarzaczu (.+)", value)
@@ -68,6 +74,15 @@ def parse_capability(text: str) -> Capability | None:
     if media_match:
         media_body, media_name = media_match.groups()
     body, location = split_location(media_body)
+    if not media_name and value.startswith((
+        "ustaw preset ", "ustaw tryb ", "wlacz tryb ", "wylacz preset",
+        "jaki preset ", "jaki profil ", "jakie presety ",
+    )):
+        if preset := _parse_climate_presets(value):
+            return None if has_foreign_letters(text) or unsafe_for_fallback(value) else preset
+    if not media_name and any(word in value for word in ("wody", "woda", "bojler", "podgrzewacz")):
+        if water := _parse_water_temperature(value):
+            return None if has_foreign_letters(text) or unsafe_for_fallback(value) else water
     media = {
         "wstrzymaj muzyke": "media_pause",
         "zatrzymaj muzyke": "media_pause",
@@ -88,6 +103,9 @@ def parse_capability(text: str) -> Capability | None:
         )
     if media_match:
         return None
+    if "odkurzacz" in body or "sprzatanie" in body or "odkurzanie" in body:
+        if vacuum := _parse_vacuum_control(body, location):
+            return None if has_foreign_letters(text) or unsafe_for_fallback(value) else vacuum
     maintenance = {
         "czy wszystkie urzadzenia sa sprawne": "health",
         "czy wszystkie urzadzenia dzialaja": "health",
@@ -153,9 +171,136 @@ def parse_capability(text: str) -> Capability | None:
     match = re.fullmatch(r"co mam(?: (dzis|dzisiaj|jutro))? w kalendarzu(?: (.+))?", value)
     if match:
         return Capability("calendar", "calendar", name=match[2], day=int(match[1] == "jutro"))
-    match = re.fullmatch(r"uruchom (scene|skrypt|rutyne) (.+)", value)
+    match = re.fullmatch(r"(?:uruchom|wlacz) (scene|skrypt|rutyne) (.+)", value)
     if match:
         return Capability("routine", "scene" if match[1] == "scene" else "script", name=match[2])
+    if match := re.fullmatch(
+        r"(uruchom automatyzacje|(?:nacisnij|wcisnij) przycisk) (.{1,120})",
+        body,
+    ):
+        if has_foreign_letters(text) or unsafe_for_fallback(value):
+            return None
+        domain = "automation" if match[1] == "uruchom automatyzacje" else "button"
+        return Capability("routine", domain, match[2], location)
+    return None
+
+
+def _parse_vacuum_control(body: str, location: str | None) -> Capability | None:
+    if match := re.fullmatch(
+        r"(?:co robi odkurzacz(?: (.{1,80}))?|czy odkurzacz(?: (.{1,80}?))? (?:pracuje|sprzata))",
+        body,
+    ):
+        return Capability("vacuum_status", "vacuum", name=match[1] or match[2], location=location)
+    if match := re.fullmatch(
+        r"(wstrzymaj|zatrzymaj|przerwij|wznow) "
+        r"(?:sprzatanie|odkurzanie|odkurzacz(?: (.{1,80}))?)",
+        body,
+    ):
+        operation = {"wstrzymaj": "pause", "zatrzymaj": "stop", "przerwij": "stop",
+                     "wznow": "resume"}[match[1]]
+        return Capability("vacuum_control", "vacuum", match[2], location, query=operation)
+    if match := re.fullmatch(
+        r"(?:(?:odeslij|wyslij) odkurzacz(?: (.{1,80}?))?"
+        r"|niech odkurzacz wroci) do (?:bazy|stacji|stacji dokujacej)",
+        body,
+    ):
+        return Capability("vacuum_control", "vacuum", match[1], location, query="dock")
+    return None
+
+
+_WATER_SET = re.compile(
+    r"ustaw (temperature (?:cieplej )?wody|bojler|podgrzewacz wody)"
+    r"(?: (?:w|we|na) (.{1,80}?))? na (.{1,40}?) stop(?:ien|nie|ni)"
+    r"(?: (?:w|we|na) (.{1,80}))?"
+)
+
+
+def _parse_water_temperature(value: str) -> Capability | None:
+    if match := _WATER_SET.fullmatch(value):
+        _, before, temperature, after = match.groups()
+        degrees = number(temperature)
+        if (before and after) or degrees is None or not degrees.is_integer():
+            return None
+        return Capability(
+            "set_water_temperature", "water_heater", location=before or after, value=int(degrees),
+        )
+
+    body, location = split_location(value)
+    if re.fullmatch(
+        r"jaka (?:jest )?temperatura (?:cieplej )?wody|ile stopni ma (?:ciepla )?woda"
+        r"|ile stopni ma (?:bojler|podgrzewacz wody)",
+        body,
+    ):
+        return Capability("water_temperature", "water_heater", location=location, query="current")
+    if re.fullmatch(
+        r"na ile(?: stopni)? ustawion[ya] (?:jest )?(?:bojler|podgrzewacz wody|temperatura wody)",
+        body,
+    ):
+        return Capability("water_temperature", "water_heater", location=location, query="target")
+    return None
+
+
+def _parse_climate_presets(value):
+    query, _, named = value.partition(" na termostacie ")
+    body, location = split_location(query)
+    name, end_location = split_location(named)
+    if len(name) > 80 or (location and end_location):
+        return None
+    target = {"name": name or None, "location": location or end_location}
+    if body == "jakie presety ma termostat":
+        return Capability("climate_presets", "climate", query="options", **target)
+    if body in {"jaki preset ma termostat", "jaki profil ma termostat"}:
+        return Capability("climate_presets", "climate", query="current", **target)
+    if body == "wylacz preset":
+        return Capability("set_preset_mode", "climate", payload="none", **target)
+    if match := re.fullmatch(r"(ustaw preset|ustaw tryb|wlacz tryb) (.{1,80})", body):
+        verb, mode = match.groups()
+        if verb == "ustaw preset" or mode in PRESET_NAMES or mode in PRESET_ALIASES:
+            return Capability("set_preset_mode", "climate", payload=mode, **target)
+    return None
+
+
+INPUT_QUESTIONS = {
+    "jakie wejscia sa dostepne": ("", "options"),
+    "jakie wejscia ma telewizor": ("tv", "options"),
+    "jakie wejscie jest wybrane": ("", "current"),
+}
+
+
+def _split_input_room(value):
+    match = re.fullmatch(r"(.+?) (?:w|we) (.{1,80})", value)
+    return match.groups() if match else (value, None)
+
+
+def _parse_media_inputs(value: str) -> Capability | None:
+    if match := re.fullmatch(r"(?:przelacz|ustaw) (.{1,160}?) na (.{1,248})", value):
+        target, before = _split_input_room(match[1])
+        body, after = _split_input_room(match[2])
+        if before and after:
+            return None
+        source, _, name = body.partition(" na odtwarzaczu ")
+        if not 0 < len(source) <= 80 or len(name) > 80:
+            return None
+        if target in {"wejscie", "zrodlo", "odtwarzacz"}:
+            name, kind = name or None, ""
+        elif name:
+            return None
+        elif target in {"telewizor", "tv"}:
+            name, kind = None, "tv"
+        else:
+            name, kind = target, ""
+        return Capability(
+            "select_source", "media_player", name, before or after, payload=source, kind=kind,
+        )
+    body, location = _split_input_room(value)
+    question, _, name = body.partition(" na odtwarzaczu ")
+    if len(name) <= 80 and (intent := INPUT_QUESTIONS.get(question)):
+        kind, query = intent
+        if kind and name:
+            return None
+        return Capability(
+            "media_inputs", "media_player", name or None, location, kind=kind, query=query,
+        )
     return None
 
 

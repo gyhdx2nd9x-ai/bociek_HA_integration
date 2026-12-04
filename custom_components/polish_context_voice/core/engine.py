@@ -38,6 +38,7 @@ from .home_model.light_profiles import (
     lights_for_command,
     matches_light_role,
 )
+from .light_color import COLOR_ACTIONS
 from .light_feedback import light_state_feedback, snapshot_light_state
 from .llm.limits import FallbackBusy
 from .nlu.light_prefix import light_prefixes
@@ -53,6 +54,7 @@ REFERENCE_CANDIDATE_LIMIT = 64
 REFERENCE_GROUP_LIMIT = 256
 LIGHT_ALTERNATIVES = {"voice_task": "robocze", "voice_ambient": "dekoracyjne"}
 ROOM_LIGHT_KINDS = nlu.LIT_KINDS | {"light", "all_lights", "purpose_light"}
+LIGHT_REFERENCE_ACTIONS = COLOR_ACTIONS | {Action.ON, Action.OFF, Action.BRIGHTNESS}
 
 
 @dataclass
@@ -366,7 +368,7 @@ class Engine:
         if proposal is not None and proposal.kind == "reference":
             if has_foreign_letters(request.text):
                 return Result("clarify", "Powtórz pełne polecenie.", reason="no_reference")
-            if memory is None or proposal.action not in {Action.ON, Action.OFF, Action.BRIGHTNESS}:
+            if memory is None or proposal.action not in LIGHT_REFERENCE_ACTIONS:
                 return self._ask_reference(proposal, request)
             previous = memory.command
             query = previous.query or previous.proposal
@@ -382,6 +384,7 @@ class Engine:
                     previous.proposal,
                     action=proposal.action,
                     value=proposal.value,
+                    mode=proposal.mode,
                 ),
             )
             return await self._run(command, request)
@@ -686,7 +689,7 @@ class Engine:
         result = Result(
             "clarify", "Które światło masz na myśli? Podaj jego nazwę.", reason=reason,
         )
-        if proposal.action not in {Action.ON, Action.OFF, Action.BRIGHTNESS}:
+        if proposal.action not in LIGHT_REFERENCE_ACTIONS:
             return result
         home = self.model_provider()
         scope = resolve_scope(proposal, request, home)
@@ -1222,6 +1225,7 @@ class Engine:
             result.speech = "Zgaszono zapalone światła. Brakuje odczytu stanu pozostałych."
         if (
             result.status in {"executed", "dry_run"}
+            and command.proposal.action != Action.KIOSK
             and result.targets
             and all(identifier.startswith("light.") for identifier in result.targets)
         ):

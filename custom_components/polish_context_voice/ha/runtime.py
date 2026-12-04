@@ -12,7 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from ..core.calendar import parse_calendar
+from ..core.calendar import parse_calendar, period
 from ..core.communication import ACTION_FAILED_SPEECH
 from ..core.context.admission import Admission, RequestBusy
 from ..core.context.dialogue import Dialogue, classify_reply
@@ -20,6 +20,7 @@ from ..core.diagnostics import RequestDiagnostics
 from ..core.engine import Engine
 from ..core.home_model.cache import ModelCache
 from ..core.home_model.health import check
+from ..core.kiosk import CALENDAR_VIEW_NAMES, parse_kiosk
 from ..core.llm.limits import LimitedFallback
 from ..core.llm.router import OpenAICompatibleFallback
 from ..core.maintenance import DEFAULT_BATTERY_THRESHOLD
@@ -27,11 +28,13 @@ from ..core.media_search import follows as follows_media_search
 from ..core.media_search import parse_media_search
 from ..core.music import music_health, parse_music
 from ..core.music_session import MusicSession
-from ..core.nlu.capabilities import parse_capability
+from ..core.nlu.capabilities import Capability, parse_capability
+from ..core.nlu.normalize import normalize
 from ..core.nlu.timers import is_timer_followup, is_timer_request, is_timer_response_echo
+from ..core.resolver import resolve_kiosk
 from ..core.stoic import parse_stoic
 from ..core.types import Call, Result, Risk
-from ..core.vacuum import mapped_rooms
+from ..core.vacuum import genius_ready, mapped_rooms, requested_room
 from ..core.vacuum import match_command as match_vacuum
 from ..core.vacuum import resolve_command as resolve_vacuum
 from .intents import HAExecutor
@@ -44,6 +47,7 @@ class Runtime:
         self.cache = ModelCache(lambda: snapshot(hass))
         self.admission = Admission(limit=8)
         self.diagnostics = RequestDiagnostics()
+        self.custom_commands = None
         self.pending = {}
         self.pending_timers = {}
         self.pending_capabilities = {}
@@ -139,6 +143,19 @@ class Runtime:
                         conversation_id=request.conversation_id,
                     )
                 with trace.stage("routing"):
+                    custom = self.custom_commands and self.custom_commands.find(
+                        request, lambda: self.visible_model(user),
+                    )
+                if custom:
+                    from .capabilities import process as process_capability
+
+                    self._discard_control_turns(request.session_key)
+                    self.pending_calendars.pop(request.session_key, None)
+                    self.media_search_pending.pop(request.session_key, None)
+                    return await trace.run(process_capability(
+                        self, request, context, Capability("custom_command", name=custom.id),
+                    ))
+                with trace.stage("routing"):
                     vacuum_match = match_vacuum(request.text)
                 if vacuum_match:
                     self._discard_control_turns(request.session_key)
@@ -174,6 +191,22 @@ class Runtime:
                     )
                 with trace.stage("routing"):
                     calendar_command = parse_calendar(request.text)
+                    if calendar_command and calendar_command.operation == "show":
+                        from homeassistant.util import dt as dt_util
+
+                        kiosk = parse_kiosk(normalize(request.text))
+                        if (
+                            kiosk and kiosk.kind == "kiosk_calendar"
+                            and not calendar_command.calendar
+                        ) and (
+                            (kiosk.mode in CALENDAR_VIEW_NAMES and kiosk.mode != "Day")
+                            or (kiosk.location is not None
+                             and period(calendar_command.when, dt_util.now()) is None)
+                            or (kiosk.location is None
+                                and resolve_kiosk(kiosk, request, self.cache.get()).error
+                                not in {"missing_area", "kiosk_missing"})
+                        ):
+                            calendar_command = None
                     calendar_turn = self.pending_calendars.get(request.session_key)
                     calendar_followup = (
                         calendar_turn is not None
@@ -354,7 +387,7 @@ def nlu_calendar_followup(text):
 
 
 async def _process_vacuum(runtime, request, context, user, match):
-    """Resolve and execute a whole-map or mapped-room Dreame clean request."""
+    """Prefer a matching Dreame program, then use native HA vacuum cleaning."""
     model = runtime.visible_model(user)
     candidates = [
         entity
@@ -365,6 +398,23 @@ async def _process_vacuum(runtime, request, context, user, match):
         and "voice_block" not in entity.labels
     ]
     vacuums = [entity for entity in candidates if entity.available]
+    room = requested_room(match)
+    matching = [
+        entity for entity in vacuums
+        if room and resolve_vacuum(match, mapped_rooms(runtime.hass.states.get(entity.id))).room
+    ]
+    use_native = not candidates or (room and not matching and any(
+        entity.domain == "vacuum" and entity.platform != "dreame_vacuum"
+        and entity.exposed and "voice_block" not in entity.labels
+        for entity in model.entities.values()
+    ))
+    if use_native:
+        from .capabilities import process as process_capability
+
+        return await process_capability(
+            runtime, request, context, Capability("vacuum_clean", "vacuum", location=room),
+        )
+    vacuums = matching or vacuums
     if not vacuums and candidates:
         return Result(
             "unsupported", ACTION_FAILED_SPEECH, reason="vacuum_unavailable", route="vacuum",
@@ -386,6 +436,8 @@ async def _process_vacuum(runtime, request, context, user, match):
             conversation_id=request.conversation_id,
         )
     vacuum = vacuums[0]
+    if "voice_high_risk" in vacuum.labels or vacuum.members:
+        return Result("blocked", ACTION_FAILED_SPEECH, reason="high_risk_disabled", route="vacuum")
     state = runtime.hass.states.get(vacuum.id)
     command = resolve_vacuum(match, mapped_rooms(state))
     if command.room == "":
@@ -396,12 +448,7 @@ async def _process_vacuum(runtime, request, context, user, match):
             route="vacuum",
         )
     attributes = state.attributes if state is not None else {}
-    mode = str(attributes.get("cleangenius_mode", "")).casefold()
-    if not attributes.get("cleangenius") or mode not in {
-        "vacuum and mop",
-        "odkurzanie i mopowanie",
-        "odkurzanie oraz mopowanie",
-    }:
+    if not genius_ready(attributes):
         return Result(
             "blocked",
             "Domyślny tryb GeniusClean z mopowaniem nie jest teraz ustawiony.",
@@ -432,8 +479,15 @@ async def _process_vacuum(runtime, request, context, user, match):
     executor = HAExecutor(runtime.hass, context)
     try:
         await executor.preflight(result.calls, request)
-        if command.room is not None and command.room not in mapped_rooms(
-            runtime.hass.states.get(vacuum.id)
+        current = runtime.hass.states.get(vacuum.id)
+        if current is None or not genius_ready(current.attributes):
+            return Result(
+                "blocked", "Tryb sprzątania się zmienił. Powtórz polecenie.",
+                reason="vacuum_genius_mode_not_ready", route="vacuum",
+            )
+        if command.room is not None and (
+            current.attributes.get("selected_map") != attributes.get("selected_map")
+            or resolve_vacuum(match, mapped_rooms(current)) != command
         ):
             return Result(
                 "blocked",

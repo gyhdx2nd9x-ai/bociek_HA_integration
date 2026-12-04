@@ -1,7 +1,7 @@
 {
   "domain": "polish_context_voice",
   "name": "HA Polish Context Voice",
-  "version": "0.10.0b30",
+  "version": "0.10.0b33",
   "config_flow": true,
   "integration_type": "service",
   "iot_class": "local_push",

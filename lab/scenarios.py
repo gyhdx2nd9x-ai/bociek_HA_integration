@@ -22,11 +22,16 @@ from .calendar_scenarios import exercise_calendar
 from .capability_scenarios import exercise_capabilities
 from .communication_scenarios import exercise_communication
 from .content_options_scenarios import exercise_content_options
+from .cover_tilt_scenarios import exercise_cover_tilt
+from .custom_commands_scenarios import exercise_custom_commands
 from .diagnostics_scenarios import exercise_diagnostics
 from .dialogue_scenarios import exercise_dialogue
 from .e3_catalog_scenarios import exercise_e3_catalog
+from .kiosk_scenarios import exercise_kiosks
 from .light_background_scenarios import exercise_light_background
 from .light_category_scenarios import exercise_light_categories
+from .light_color_scenarios import exercise_light_color
+from .media_input_scenarios import exercise_media_inputs
 from .media_search_scenarios import exercise_media_search
 from .missing_reference_scenarios import exercise_missing_references
 from .music_scenarios import exercise_music
@@ -34,13 +39,20 @@ from .profile_scenarios import exercise_profiles
 from .registry_context_scenarios import exercise_registry_context
 from .response_facts_scenarios import exercise_response_facts
 from .role_scenarios import exercise_roles
+from .room_comfort_scenarios import exercise_room_comfort
+from .routine_scenarios import exercise_routines
 from .self_test_scenarios import exercise_self_test
 from .state_scope_scenarios import exercise_state_scope
 from .stoic_scenarios import exercise_stoic
 from .temperature_feedback_scenarios import exercise_temperature_feedback
 from .timer_scenarios import exercise_timers
 from .translation_scenarios import exercise_translations
-from .vacuum_scenarios import exercise_vacuum
+from .vacuum_scenarios import (
+    exercise_native_vacuum_controls,
+    exercise_vacuum,
+    exercise_vacuum_cleaning,
+)
+from .water_heater_scenarios import exercise_water_heater
 
 DOMAIN = "polish_context_voice"
 MAIN = "light.lab_main_lights"
@@ -368,6 +380,10 @@ async def exercise(hass, entry, fixture, client, session, token, user, report):
             assert hass.states.get(SWITCH).state == "off"
 
         await exercise_vacuum(hass, client, agent, user, report, case, fixture["satellite"])
+        await exercise_native_vacuum_controls(
+            hass, client, agent, report, case, fixture["satellite"],
+        )
+        await exercise_vacuum_cleaning(hass, client, agent, report, case, fixture["satellite"])
 
         with case(report, "inflected_light_alias_native_conversation_and_preview"):
             await set_lights("on")
@@ -752,6 +768,14 @@ async def exercise(hass, entry, fixture, client, session, token, user, report):
         await exercise_branding(hass, client, session, token, report, case)
         await exercise_translations(hass, entry, report, case)
         await exercise_assist_pipeline(hass, fixture, client, agent, user, report, case)
+        await exercise_room_comfort(hass, fixture, client, agent, report, case)
+        await exercise_routines(hass, fixture, client, agent, report, case)
+        await exercise_water_heater(hass, fixture, client, agent, report, case)
+        await exercise_kiosks(hass, entry, fixture, client, agent, report, case)
+        await exercise_cover_tilt(hass, fixture, client, agent, report, case)
+        await exercise_light_color(hass, fixture, client, agent, report, case)
+        await exercise_media_inputs(hass, entry, fixture, client, agent, report, case)
         await exercise_registry_context(hass, entry, command, report, case)
+        await exercise_custom_commands(hass, entry, fixture, client, agent, report, case)
     finally:
         unsubscribe()

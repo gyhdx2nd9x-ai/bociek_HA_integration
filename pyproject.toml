@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ha-polish-context-voice"
-version = "0.10.0b30"
+version = "0.10.0b33"
 description = "Deterministic Polish semantic voice control for Home Assistant"
 requires-python = ">=3.12"
 license = "MIT"

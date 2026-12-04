@@ -175,7 +175,13 @@ async def _process(hass, request, context, result, expected_intent=None):
         language="pl",
         agent_id=agent.entity_id,
     )
-    recognized = await agent.async_recognize_intent(user_input)
+    if recognize_intents := getattr(agent, "async_recognize_intents", None):
+        # Since HA 2026.12, results are ordered. Only the first strict match
+        # is eligible, so a lower-ranked timer cannot override another intent.
+        matches = await recognize_intents(user_input, strict_intents_only=True)
+        recognized = matches[0] if matches else None
+    else:
+        recognized = await agent.async_recognize_intent(user_input)
     if recognized is None or recognized.unmatched_entities:
         return
     name = recognized.intent.name

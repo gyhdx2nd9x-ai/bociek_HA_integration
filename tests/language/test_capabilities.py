@@ -352,3 +352,48 @@ def test_rain_end_question_is_native_weather(text):
 )
 def test_rain_end_never_discards_unknown_suffix(text):
     assert parse_capability(text) is None
+
+
+def test_automation_is_triggered_with_conditions_and_never_enabled():
+    rule = entity(
+        "automation", None, aliases=("wieczór",), labels=frozenset({"voice_routine"}), state="on"
+    )
+    text = "Uruchom automatyzację wieczór"
+    result = plan(text, rule, source_area="living_room")
+    assert result.status == "confirm" and result.targets == (rule.id,)
+    assert result.calls[0].service == "trigger" and result.calls[0].required_state == "on"
+    assert result.calls[0].data == {"skip_condition": False}
+    disabled = plan(text, replace(rule, state="off"))
+    assert disabled.reason == "automation_disabled" and not disabled.calls
+    assert parse_capability("Włącz automatyzację wieczór") is None
+    assert parse_capability("Uruchom automatyzację wieczór i zamknij rolety") is None
+
+
+def test_named_button_uses_locality_and_still_needs_opt_in():
+    left = entity("button", "living_room", aliases=("dzwonek",), state="unknown")
+    right = entity(
+        "input_button", "kitchen", aliases=("dzwonek",), state="unknown",
+        labels=frozenset({"voice_routine"}),
+    )
+    text = "Naciśnij przycisk dzwonek"
+    assert plan(text, left, right, source_area="living_room").reason == "routine_not_approved"
+    result = plan(text + " w kuchni", left, right, source_area="living_room")
+    assert result.status == "confirm" and result.targets == (right.id,)
+    assert result.calls[0].service == "press"
+    assert plan(text, left, right).reason == "ambiguous_target"
+
+
+@pytest.mark.parametrize("device_class", ["restart", "update"])
+def test_administrative_buttons_remain_blocked(device_class):
+    button = entity(
+        "button", None, aliases=("centrala",), state="unknown", device_class=device_class,
+        labels=frozenset({"voice_routine"}),
+    )
+    result = plan("Wciśnij przycisk centrala", button)
+    assert result.status == "blocked" and not result.calls
+
+
+def test_scene_accepts_common_activation_phrase():
+    scene = entity("scene", None, aliases=("kino",), labels=frozenset({"voice_routine"}))
+    result = plan("Włącz scenę Kino", scene)
+    assert result.status == "confirm" and result.calls[0].service == "turn_on"

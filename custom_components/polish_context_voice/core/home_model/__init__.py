@@ -53,6 +53,7 @@ class Entity:
     platform: str | None = None
     config_entry_id: str | None = None
     unique_id: str | None = None
+    kiosk_control: str | None = None
 
     @property
     def domain(self) -> str:

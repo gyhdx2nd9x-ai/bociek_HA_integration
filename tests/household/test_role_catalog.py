@@ -19,9 +19,11 @@ def light(name, **kwargs):
 def test_catalog_covers_runtime_roles():
     assert set(CATALOG) == ROLES
     assert allowed_roles("switch") == GUARD_ROLES | {"voice_safe_all"}
-    assert "voice_routine" in allowed_roles("scene")
+    for domain in ("scene", "script", "automation", "button", "input_button"):
+        assert "voice_routine" in allowed_roles(domain)
     assert "voice_all_off" not in allowed_roles("sensor")
-    assert "voice_primary" in allowed_roles("weather")
+    for domain in ("weather", "vacuum", "water_heater"):
+        assert "voice_primary" in allowed_roles(domain)
     assert "voice_all_off" in allowed_roles("sensor", {"voice_all_off"})
 
 

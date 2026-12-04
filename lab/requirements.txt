@@ -1,14 +1,16 @@
 # Actual HA version used by the isolated integration test environment.
-homeassistant==2026.11.3
+homeassistant==2026.12.0
 # Native conversation + MCP manifests in the pinned HA release.
 gazetteer-matcher==1.1.0
-hassil==3.12.1
-home-assistant-intents==2026.10.27
+hassil==3.13.1
+home-assistant-intents==2026.12.1
 mcp==2.3.0
 aiohttp_sse==2.2.0
-anyio==4.15.1
+anyio==4.16.0
 # Native satellite/voice dependencies, test environment only.
 mutagen==1.48.1
 ha-ffmpeg==3.2.2
 pymicro-vad==1.0.1
 pyspeex-noise==1.0.2
+# voice_support imports Supervisor types even in a standalone Core.
+aiohasupervisor==0.11.0

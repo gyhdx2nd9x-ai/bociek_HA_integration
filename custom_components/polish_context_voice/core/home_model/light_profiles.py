@@ -36,7 +36,8 @@ def has_light_semantic_roles(entities):
 def has_default_light(home, area):
     # An unavailable or unexposed configured main light is still configured.
     return any(
-        entity.domain == "light" and entity.area_id == area and "voice_default_on" in entity.labels
+        entity.domain == "light" and not entity.kiosk_control
+        and entity.area_id == area and "voice_default_on" in entity.labels
         for entity in home.entities.values()
     )
 
@@ -50,7 +51,9 @@ def lights_for_command(entities, action, qualifier=None):
     Guards such as ``voice_block`` and ``voice_exclude_all`` are applied by the
     caller after this selection and are never bypassed.
     """
-    lights = [entity for entity in entities if entity.domain == "light"]
+    lights = [
+        entity for entity in entities if entity.domain == "light" and not entity.kiosk_control
+    ]
     if qualifier:
         return [entity for entity in lights if matches_light_role(entity.labels, qualifier)]
 

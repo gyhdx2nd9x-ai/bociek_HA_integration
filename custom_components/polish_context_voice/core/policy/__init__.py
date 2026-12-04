@@ -5,9 +5,18 @@ import math
 from ..capability_catalog import definition_for, prepare_entity
 from ..capability_contracts import annotate_capability
 from ..communication import ACTION_FAILED_SPEECH
+from ..cover_tilt import tilt_call
+from ..kiosk import confirmation_prompt, control_call, dashboard_options
+from ..light_color import COLOR_ACTIONS, color_error
 from ..types import Action, Call, Result, Risk
 
 THRESHOLDS = {Risk.LOW: 0.85, Risk.MEDIUM: 0.97, Risk.HIGH: 1.0}
+HVAC_MODE_SPEECH = {
+    "heat": "ogrzewanie",
+    "cool": "chłodzenie",
+    "auto": "automatyczny",
+    "off": "wyłączony",
+}
 
 
 def evaluate(proposal, resolution):
@@ -26,6 +35,8 @@ def evaluate(proposal, resolution):
     )
     if resolution.target_unavailable:
         return Result("clarify", ACTION_FAILED_SPEECH, reason=resolution.error, **base)
+    if resolution.error == "kiosk_missing":
+        return Result("clarify", "Brakuje tej funkcji ekranu.", reason=resolution.error, **base)
     if resolution.error:
         return Result(
             "clarify",
@@ -53,7 +64,9 @@ def evaluate(proposal, resolution):
         for e in entities
     ):
         risk = Risk.HIGH
-    elif any(e.domain in {"cover", "climate", "switch", "media_player"} for e in entities):
+    elif proposal.action != Action.KIOSK and any(
+        e.domain in {"cover", "climate", "humidifier", "switch", "media_player"} for e in entities
+    ):
         risk = Risk.MEDIUM
     base["risk"] = risk
     if risk == Risk.HIGH:
@@ -80,7 +93,7 @@ def evaluate(proposal, resolution):
                         "blocked", "Wentylator nie obsługuje tej operacji.",
                         reason="capability", **base,
                     )
-            elif entity.domain not in {"light", "switch", "media_player"}:
+            elif entity.domain not in {"light", "switch", "media_player", "humidifier"}:
                 return Result(
                     "blocked", "Ta operacja nie jest obsługiwana.", reason="capability", **base
                 )
@@ -124,6 +137,76 @@ def evaluate(proposal, resolution):
                     reason="range", **base,
                 )
             data = {parameter: int(value)}
+        elif action in COLOR_ACTIONS:
+            if entity.domain != "light" or entity.kiosk_control:
+                return Result("blocked", "Wybierz lampę.", reason="capability", **base)
+            service = "turn_on"
+            data = (
+                {"color_name": proposal.mode} if action == Action.LIGHT_COLOR
+                else {"color_temp_kelvin": proposal.value}
+            )
+            if denied := color_error(entity.attributes, data):
+                reason, speech = denied
+                return Result("blocked", speech, reason=reason, **base)
+        elif action == Action.COVER_TILT:
+            planned = tilt_call(entity.attributes, proposal.mode, proposal.value)
+            if entity.domain != "cover" or planned is None:
+                return Result(
+                    "blocked", "Nie mogę tak ustawić lameli.", reason="capability", **base,
+                )
+            service, data = planned
+        elif action == Action.KIOSK:
+            if planned := control_call(entity, proposal):
+                service, data = planned
+            elif proposal.kind == "kiosk_screen" and proposal.mode == "brightness":
+                value = proposal.value
+                if type(value) not in (int, float) or not 0 <= value <= 100:
+                    return Result(
+                        "blocked", "Podaj jasność od 0 do 100 procent.", reason="range", **base
+                    )
+                return Result(
+                    "blocked", "Ten ekran nie ma regulacji jasności.", reason="capability", **base
+                )
+            elif proposal.kind == "kiosk_dashboard":
+                if not proposal.name:
+                    return Result("clarify", "Który pulpit?", reason="dashboard_name", **base)
+                if dashboard_options(entity, proposal.name):
+                    return Result(
+                        "clarify", "Podaj nazwę pulpitu i widoku.",
+                        reason="dashboard_ambiguous", **base,
+                    )
+                return Result(
+                    "clarify", "Nie ma takiego widoku na tym ekranie.",
+                    reason="dashboard_missing", **base,
+                )
+            else:
+                return Result(
+                    "blocked", "Ekran nie obsługuje tej funkcji.", reason="capability", **base
+                )
+        elif action == Action.HVAC_MODE:
+            modes = entity.attributes.get("hvac_modes")
+            if (
+                entity.domain != "climate" or proposal.mode not in HVAC_MODE_SPEECH
+                or not isinstance(modes, (list, tuple)) or proposal.mode not in modes
+            ):
+                return Result(
+                    "blocked", "Urządzenie nie obsługuje tego trybu.", reason="capability", **base
+                )
+            data = {"hvac_mode": proposal.mode}
+        elif action == Action.HUMIDITY:
+            lower = entity.attributes.get("min_humidity", 0)
+            upper = entity.attributes.get("max_humidity", 100)
+            value = proposal.value
+            if (
+                entity.domain != "humidifier" or type(value) not in (int, float)
+                or type(lower) not in (int, float) or type(upper) not in (int, float)
+                or not 0 <= value <= 100 or not lower <= value <= upper or value != int(value)
+            ):
+                return Result(
+                    "blocked", "Nie mogę ustawić takiej wilgotności.",
+                    reason="range_or_capability", **base,
+                )
+            data = {"humidity": int(value)}
         elif action == Action.SET_TEMPERATURE:
             lower = entity.attributes.get("min_temp", 7)
             upper = entity.attributes.get("max_temp", 30)
@@ -154,7 +237,27 @@ def evaluate(proposal, resolution):
     )
     if confirmation:
         names = ", ".join(e.name for e in entities)
-        if proposal.action in {Action.COVER_POSITION, Action.FAN_SPEED}:
+        if proposal.action == Action.KIOSK:
+            prompt = confirmation_prompt(proposal, names)
+        elif proposal.action == Action.HVAC_MODE:
+            prompt = (
+                f"Wyłączyć „{names}”?" if proposal.mode == "off" else
+                f"Ustawić tryb „{HVAC_MODE_SPEECH[proposal.mode]}” w „{names}”?"
+            )
+        elif proposal.action == Action.HUMIDITY:
+            prompt = f"Ustawić „{names}” na {proposal.value:g} procent?"
+        elif proposal.action in COLOR_ACTIONS:
+            prompt = (
+                f"Ustawić barwę „{names}” na {proposal.value} kelwinów?"
+                if proposal.action == Action.LIGHT_WHITE else f"Zmienić kolor „{names}”?"
+            )
+        elif proposal.action == Action.COVER_TILT:
+            if proposal.mode == "position":
+                prompt = f"Ustawić lamele w „{names}” na {proposal.value:g} procent?"
+            else:
+                verb = "Otworzyć" if proposal.mode == "open" else "Zamknąć"
+                prompt = f"{verb} lamele w „{names}”?"
+        elif proposal.action in {Action.COVER_POSITION, Action.FAN_SPEED}:
             parameter = "pozycję" if proposal.action == Action.COVER_POSITION else "prędkość"
             device = "urządzenia" if len(entities) == 1 else "urządzeń"
             quoted_names = ", ".join(f"„{entity.name}”" for entity in entities)

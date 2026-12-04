@@ -9,11 +9,17 @@ class Action(StrEnum):
     ON = "turn_on"
     OFF = "turn_off"
     BRIGHTNESS = "brightness"
+    LIGHT_COLOR = "set_light_color"
+    LIGHT_WHITE = "set_light_white"
     TEMPERATURE = "temperature"
     SET_TEMPERATURE = "set_temperature"
+    HVAC_MODE = "set_hvac_mode"
+    KIOSK = "kiosk_control"
+    HUMIDITY = "set_humidity"
     OPEN = "open_cover"
     CLOSE = "close_cover"
     COVER_POSITION = "set_cover_position"
+    COVER_TILT = "cover_tilt"
     FAN_SPEED = "set_percentage"
 
 
@@ -57,6 +63,7 @@ class Proposal:
     confidence: float = 0.99
     origin: str = "fast"
     prefer_single_light: bool = False
+    mode: str | None = None
 
 
 @dataclass(frozen=True)

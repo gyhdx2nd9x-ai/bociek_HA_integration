@@ -156,7 +156,9 @@ class WeatherEntity(weather.WeatherEntity):
     async def async_forecast_hourly(self):
         return [
             {
-                "datetime": (dt_util.now() + timedelta(hours=2)).isoformat(),
+                "datetime": dt_util.now().replace(
+                    hour=23, minute=59, second=59, microsecond=999999,
+                ).isoformat(),
                 "condition": "rainy",
                 "precipitation_probability": 80,
             }

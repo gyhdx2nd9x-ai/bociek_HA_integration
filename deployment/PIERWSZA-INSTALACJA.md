@@ -1,6 +1,6 @@
 # Pierwsza instalacja Boćka
 
-Potrzebujesz Home Assistant z Assist. Tę wersję sprawdzono na HA Core 2026.11.3.
+Potrzebujesz Home Assistant z Assist. Tę wersję sprawdzono na HA Core 2026.12.0.
 Głos możesz skonfigurować później. Pierwsze polecenie da się wpisać w Assist.
 
 ## Zainstaluj integrację
@@ -49,3 +49,13 @@ Marketplace zastępuje osobny HACS od HA 2026.11.
 Przy aktualizacji ręcznej zachowaj poprzedni folder integracji poza
 `custom_components`. Aby się wycofać, przywróć go i uruchom ponownie HA.
 W profilu Assist możesz też w każdej chwili wybrać poprzedniego agenta.
+
+
+## Dodaj własną komendę
+
+Otwórz **Bociek → Własne komendy → Dodaj komendę**. Wpisz jeden lub kilka
+wariantów, wybierz encję i akcję. Użyj **Sprawdź**, żeby zobaczyć zaplanowaną
+akcję bez zmiany stanu urządzenia. Komendy są częścią danych HA i wracają
+po aktualizacji lub po przywróceniu pełnej kopii konfiguracji.
+
+[Przykład i próby własnych komend](TESTY-0.10.0b33.md).

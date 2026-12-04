@@ -147,6 +147,7 @@ async def exercise_communication(hass, entry, fixture, client, agent, user, repo
             from homeassistant.components.assist_pipeline.default_pipeline import (
                 _DefaultPipelineProcessor,
             )
+            from homeassistant.components.assist_pipeline.run import _PipelineProcessorRequest
 
             tts_calls = []
 
@@ -164,17 +165,17 @@ async def exercise_communication(hass, entry, fixture, client, agent, user, repo
                     audio_settings=NS(needs_processor=False),
                 )
             )
-            request = NS(
-                stt_stream=None,
-                intent_input="zapal światła",
-                tts_input=None,
-                session=NS(conversation_id=None),
-                conversation_extra_system_prompt=None,
+            await processor.async_execute(
+                _PipelineProcessorRequest(
+                    intent_input="zapal światła", session=NS(conversation_id=None),
+                )
             )
-            await processor.async_execute(request)
             assert not tts_calls
-            request.intent_input = "która godzina"
-            await processor.async_execute(request)
+            await processor.async_execute(
+                _PipelineProcessorRequest(
+                    intent_input="która godzina", session=NS(conversation_id=None),
+                )
+            )
             assert len(tts_calls) == 1 and tts_calls[0]
 
         # Load the shipped blueprint using native HA substitution, then its actual automation.

@@ -1,4 +1,5 @@
 const trialType = "polish_context_voice/trial";
+const customType = "polish_context_voice/custom_commands";
 const lightingType = "polish_context_voice/lighting";
 const lightCategories = [
   ["voice_main", "Główne"], ["voice_task", "Robocze"], ["voice_ambient", "Dekoracyjne"],
@@ -41,6 +42,12 @@ template.innerHTML = `
       --bociek-border: var(--divider-color, #dfe8e5);
     }
     * { box-sizing: border-box; }
+    #custom-list { list-style: none; margin: 14px 0; padding: 0; }
+    #custom-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+    #custom-fields { display: grid; gap: 8px; padding: 0; border: 0; min-width: 0; }
+    #custom-phrases { width: 100%; resize: vertical; font: inherit; color: inherit;
+      background: var(--card-background-color, #fff); border: 1px solid var(--bociek-border);
+      border-radius: 8px; padding: 10px; }
     .bar {
       height: 56px;
       display: flex;
@@ -186,6 +193,7 @@ template.innerHTML = `
     <nav class="views" aria-label="Widoki Boćka">
       <button type="button" class="secondary" id="show-trial" aria-pressed="true">Próba polecenia</button>
       <button type="button" class="secondary" id="show-lighting" aria-pressed="false">Oświetlenie</button>
+      <button type="button" class="secondary" id="show-custom" aria-pressed="false">Własne komendy</button>
     </nav>
     <div class="layout" id="trial-view">
       <section class="card" aria-labelledby="input-title">
@@ -283,6 +291,47 @@ template.innerHTML = `
         </div>
       </section>
     </div>
+    <div class="layout lighting-layout" id="custom-view" hidden>
+      <section class="card" aria-labelledby="custom-list-title">
+        <header><h2 id="custom-list-title">Zapisane komendy</h2></header>
+        <p class="muted" id="custom-message" role="status"></p>
+        <ul id="custom-list"></ul>
+        <div class="profile-controls">
+          <button type="button" class="secondary" id="custom-new">Dodaj komendę</button>
+          <button type="button" class="secondary" id="custom-refresh">Odśwież listę</button>
+        </div>
+      </section>
+      <section class="card" id="custom-editor" hidden aria-labelledby="custom-editor-title">
+        <header><h2 id="custom-editor-title">Nowa komenda</h2></header>
+        <form id="custom-form">
+          <fieldset id="custom-fields">
+            <label for="custom-phrases">Co powiesz do Boćka?</label>
+            <textarea id="custom-phrases" rows="3" maxlength="1450"
+              placeholder="Czas na kino" aria-describedby="custom-help" required></textarea>
+            <p class="muted" id="custom-help">Możesz dodać kilka wersji. Wpisz każdą w osobnej linii.</p>
+            <label for="custom-target">Urządzenie lub encja</label>
+            <select id="custom-target" required></select>
+            <label for="custom-action">Akcja</label>
+            <select id="custom-action" required></select>
+            <div id="custom-value-row" hidden>
+              <label for="custom-value">Jasność w procentach</label>
+              <input id="custom-value" type="number" min="0" max="100" step="1">
+            </div>
+            <label for="custom-area">Skąd można wywołać komendę?</label>
+            <select id="custom-area"></select>
+            <label><input type="checkbox" id="custom-confirm"> Zawsze pytaj o potwierdzenie</label>
+            <label><input type="checkbox" id="custom-enabled" checked> Komenda aktywna</label>
+            <div class="profile-controls">
+              <button type="button" class="secondary" id="custom-preview">Sprawdź bez wykonania</button>
+              <button type="submit" class="primary">Zapisz</button>
+              <button type="button" class="secondary" id="custom-cancel">Anuluj</button>
+            </div>
+            <button type="button" class="secondary" id="custom-delete" hidden>Usuń komendę</button>
+          </fieldset>
+        </form>
+        <p class="muted" id="custom-plan" role="status"></p>
+      </section>
+    </div>
     <a class="settings" href="/config/integrations/integration/polish_context_voice">
       Otwórz ustawienia integracji
     </a>
@@ -295,7 +344,7 @@ class BociekSettingsPanel extends HTMLElement {
     this.view = this.attachShadow({ mode: "open" });
     this.view.append(template.content.cloneNode(true));
     this.$ = (query) => this.view.querySelector(query);
-    this.$("form").addEventListener("submit", (event) => {
+    this.$("#trial-view form").addEventListener("submit", (event) => {
       event.preventDefault();
       void this.runTrial();
     });
@@ -304,6 +353,28 @@ class BociekSettingsPanel extends HTMLElement {
     this.lightInputs = new Map();
     this.$("#show-trial").addEventListener("click", () => this.showLighting(false));
     this.$("#show-lighting").addEventListener("click", () => this.showLighting(true));
+    this.$("#show-custom").addEventListener("click", () => {
+      this.showView("custom");
+      if (!this.customData) void this.loadCustom();
+    });
+    this.$("#custom-new").addEventListener("click", () => this.editCustom());
+    this.$("#custom-refresh").addEventListener("click", () => void this.loadCustom());
+    this.$("#custom-target").addEventListener("change", () => this.customActions());
+    this.$("#custom-action").addEventListener("change", () => this.customValue());
+    this.$("#custom-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submitCustom("save");
+    });
+    this.$("#custom-preview").addEventListener("click", () => void this.submitCustom("preview"));
+    this.$("#custom-cancel").addEventListener("click", () => this.closeCustom());
+    this.$("#custom-delete").addEventListener("click", () => {
+      const button = this.$("#custom-delete");
+      if (button.dataset.confirmed) void this.submitCustom("delete");
+      else {
+        button.dataset.confirmed = "yes";
+        button.textContent = "Potwierdź usunięcie";
+      }
+    });
     this.$("#lighting-room").addEventListener("change", () => {
       const room = this.$("#lighting-room");
       if (this.draft.size || this.editingProfile) {
@@ -391,15 +462,148 @@ class BociekSettingsPanel extends HTMLElement {
     }
   }
 
-  showLighting(open) {
-    this.$("#trial-view").hidden = open;
-    this.$("#lighting-view").hidden = !open;
-    this.$("#show-trial").setAttribute("aria-pressed", String(!open));
-    this.$("#show-lighting").setAttribute("aria-pressed", String(open));
-    this.$("h1").textContent = open ? "Oświetlenie" : "Próba polecenia";
-    this.$(".intro p").textContent = open
-      ? "Ustaw działanie poleceń głosowych w każdym pokoju."
-      : "Sprawdź, jak Bociek zrozumie polecenie bez sterowania domem.";
+  showLighting(open) { this.showView(open ? "lighting" : "trial"); }
+
+  showView(view) {
+    const descriptions = {
+      trial: ["Próba polecenia", "Sprawdź, jak Bociek zrozumie polecenie bez sterowania domem."],
+      lighting: ["Oświetlenie", "Ustaw działanie poleceń głosowych w każdym pokoju."],
+      custom: ["Własne komendy", "Przypisz własną frazę do urządzenia, sceny lub skryptu."],
+    };
+    for (const key of Object.keys(descriptions)) {
+      this.$("#" + key + "-view").hidden = key !== view;
+      this.$("#show-" + key).setAttribute("aria-pressed", String(key === view));
+    }
+    this.$("h1").textContent = descriptions[view][0];
+    this.$(".intro p").textContent = descriptions[view][1];
+  }
+
+  async loadCustom() {
+    if (this.customBusy) return;
+    this.customBusy = true;
+    try {
+      this.customData = await this.api.callWS({ type: customType });
+      this.closeCustom();
+      this.renderCustom();
+    } catch {
+      this.$("#custom-message").textContent = "Nie udało się wczytać listy komend.";
+    } finally {
+      this.customBusy = false;
+    }
+  }
+
+  renderCustom(message = "") {
+    const { rules, targets, read_only: readOnly } = this.customData;
+    const list = this.$("#custom-list");
+    list.replaceChildren();
+    for (const rule of rules) {
+      const row = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = rule.phrases[0];
+      button.disabled = readOnly;
+      button.addEventListener("click", () => this.editCustom(rule));
+      const target = targets.find((item) => item.id === rule.target);
+      row.append(button, " · " + (target?.name || "Encja niedostępna")
+        + (rule.enabled ? "" : " · Wyłączona"));
+      list.append(row);
+    }
+    this.$("#custom-new").disabled = readOnly || !targets.length;
+    this.$("#custom-message").textContent = message || (readOnly
+      ? "Zapisane dane wymagają sprawdzenia."
+      : !targets.length ? "Udostępnij urządzenie lub rutynę w Assist."
+        : rules.length ? "" : "Dodaj pierwszą własną komendę.");
+  }
+
+  editCustom(rule) {
+    if (!this.customData || this.customBusy || this.customData.read_only) return;
+    this.customRule = rule;
+    this.$("#custom-editor-title").textContent = rule ? "Edytuj komendę" : "Nowa komenda";
+    const target = this.$("#custom-target");
+    target.replaceChildren(new Option("Wybierz encję", ""));
+    for (const item of this.customData.targets) {
+      target.append(new Option(`${item.name} · ${item.entity_id}`, item.id));
+    }
+    if (rule && !this.customData.targets.some((item) => item.id === rule.target)) {
+      target.append(new Option("Zapisana encja niedostępna", rule.target));
+    }
+    target.value = rule?.target || "";
+    const area = this.$("#custom-area");
+    area.replaceChildren(new Option("Z dowolnego pokoju", ""));
+    for (const item of this.customData.areas) area.append(new Option(item.name, item.id));
+    if (rule?.area && !this.customData.areas.some((item) => item.id === rule.area)) {
+      area.append(new Option("Zapisany pokój niedostępny", rule.area));
+    }
+    area.value = rule?.area || "";
+    this.$("#custom-phrases").value = rule?.phrases.join("\n") || "";
+    this.$("#custom-confirm").checked = rule?.confirm || false;
+    this.$("#custom-enabled").checked = rule?.enabled ?? true;
+    this.$("#custom-value").value = rule?.value ?? 50;
+    this.$("#custom-delete").hidden = !rule;
+    this.$("#custom-delete").textContent = "Usuń komendę";
+    delete this.$("#custom-delete").dataset.confirmed;
+    this.$("#custom-plan").textContent = "";
+    this.customActions(rule?.action);
+    this.$("#custom-editor").hidden = false;
+    this.$("#custom-phrases").focus();
+  }
+
+  closeCustom() {
+    this.$("#custom-editor").hidden = true;
+    this.customRule = null;
+  }
+
+  customActions(previous) {
+    const selected = this.$("#custom-target").value;
+    const target = this.customData.targets.find((item) => item.id === selected);
+    const select = this.$("#custom-action");
+    const choices = target?.actions || (selected && this.customRule ? [this.customRule.action] : []);
+    select.replaceChildren(new Option("Wybierz akcję", ""));
+    for (const action of choices) select.append(new Option(this.customData.actions[action], action));
+    select.value = choices.includes(previous) ? previous : choices.length === 1 ? choices[0] : "";
+    this.customValue();
+  }
+
+  customValue() {
+    const brightness = this.$("#custom-action").value === "brightness";
+    this.$("#custom-value-row").hidden = !brightness;
+    this.$("#custom-value").required = brightness;
+  }
+
+  async submitCustom(operation) {
+    if (this.customBusy) return;
+    const form = this.$("#custom-form");
+    if (operation !== "delete" && !form.reportValidity()) return;
+    const action = this.$("#custom-action").value;
+    const message = {type: customType, operation, revision: this.customData.revision};
+    if (this.customRule) message.rule_id = this.customRule.id;
+    if (operation !== "delete") message.rule = {
+      phrases: this.$("#custom-phrases").value.split("\n").map((line) => line.trim()).filter(Boolean),
+      target: this.$("#custom-target").value, action, area: this.$("#custom-area").value || null,
+      value: action === "brightness" ? Number(this.$("#custom-value").value) : null,
+      confirm: this.$("#custom-confirm").checked, enabled: this.$("#custom-enabled").checked,
+    };
+    const plan = this.$("#custom-plan");
+    this.customBusy = this.$("#custom-fields").disabled = true;
+    plan.textContent = "";
+    try {
+      const result = await this.api.callWS(message);
+      if (operation === "preview") {
+        plan.textContent = result.actions.length
+          ? result.targets.join(", ") + " · " + result.actions.join(", ")
+              + (result.confirmation ? " · Wymaga potwierdzenia." : " · Wykona się od razu.")
+          : result.speech;
+      } else {
+        this.customData = result;
+        this.closeCustom();
+        this.renderCustom(operation === "delete" ? "Usunięto komendę." : "Zapisano komendę.");
+      }
+    } catch (error) {
+      plan.textContent = error?.message || "Nie udało się zapisać zmian.";
+    } finally {
+      this.customBusy = this.$("#custom-fields").disabled = false;
+    }
   }
 
   tellLighting(message) { this.$("#lighting-message").textContent = message; }

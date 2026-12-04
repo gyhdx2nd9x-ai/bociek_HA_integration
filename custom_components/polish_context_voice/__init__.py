@@ -21,11 +21,16 @@ async def async_setup_entry(hass, entry):
     from homeassistant.helpers import llm
 
     from .core.home_model.light_profiles import PRESETS_OPTION
+    from .ha.custom_commands import KEY, CustomCommands
     from .ha.llm_api import SemanticAPI
     from .ha.runtime import Runtime
     from .ha.websocket import register
 
     runtime = Runtime(hass, entry)
+    if KEY not in hass.data:
+        hass.data[KEY] = CustomCommands(hass)
+    runtime.custom_commands = hass.data[KEY]
+    await runtime.custom_commands.load()
     loaded_data = entry.data
     loaded_options = {key: value for key, value in entry.options.items() if key != PRESETS_OPTION}
 

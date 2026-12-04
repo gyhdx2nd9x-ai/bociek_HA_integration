@@ -1,7 +1,10 @@
 """Whole-utterance grammar. Unconsumed words never become silent actions."""
 
 import re
+from dataclasses import replace
 
+from ..kiosk import parse_kiosk
+from ..light_color import COLOR_ACTIONS, HA_COLORS, WHITE_KELVIN
 from ..types import Action, Proposal
 from .normalize import has_foreign_letters, normalize
 from .numbers import number
@@ -24,11 +27,26 @@ LIT_KINDS = {"lit_lights", "all_lit_lights"}
 COVERS = {"rolety", "zaluzje", "zaslony"}
 SINGLE_COVERS = {"roleta", "rolete", "zaluzja", "zaslona", "zaslone"}
 FANS = {"wentylator", "wiatrak"}
+HUMIDITY_DEVICES = {"nawilzacz": "humidifier", "osuszacz": "dehumidifier"}
+CLIMATE_MODES = {
+    "wlacz ogrzewanie": "heat",
+    "wlacz chlodzenie": "cool",
+    "ustaw tryb ogrzewania": "heat",
+    "ustaw tryb chlodzenia": "cool",
+    "ustaw tryb automatyczny": "auto",
+    "wylacz termostat": "off",
+}
 OPEN = r"(?:otworz|otworzyc)"
 CLOSE = r"(?:zamknij|zamknac)"
 VERB = rf"(?:{ON}|{OFF}|{OPEN}|{CLOSE}|ustaw|przyciemnij|sciemnij|rozjasnij)"
 IMMEDIATE_PREFIX = re.compile(rf"^(?:a )?teraz (?=(?:{VERB}|ja|je|go|to)\b)")
 PERCENT_UNIT = r"(?:%|procent|proc)"
+TILT_POSITION = re.compile(rf"ustaw lamele na (.+?)\s*{PERCENT_UNIT}")
+TILT_MODES = {"otworz lamele": "open", "zamknij lamele": "close"}
+LIGHT_COLOR_REQUEST = re.compile(
+    rf"ustaw (.+?) na ({'|'.join((*HA_COLORS, *WHITE_KELVIN))}|[0-9 .]+ kelwin(?:y|ow)?)"
+    r"(?: (?:w|we|na) (.+))?"
+)
 BRIGHTNESS_REPLY = re.compile(rf"(?:i )?jeszcze (?:na|do) (.+?)\s*{PERCENT_UNIT}")
 LIGHT_PURPOSE_ROLES = {
     "do czytania": "voice_task",
@@ -111,6 +129,12 @@ def parse(text: str) -> Proposal | None:
     value = re.sub(r"^(?:czy )?(?:mozesz|moglbys|moglabys) (?:mi )?", "", value)
     value = re.sub(r"^prosze (?:o )?", "", value)
     value = re.sub(r" prosze$", "", value)
+    if value.startswith(("wlacz ekran", "wylacz ekran", "zgas ekran", "pokaz ", "otworz kalendarz",
+                         "zamknij kalendarz", "zamknij widok odtwarzania", "ustaw ekran",
+                         "ustaw jasnosc ekranu", "przyciemnij ekran", "sciemnij ekran",
+                         "rozjasnij ekran")):
+        if kiosk := parse_kiosk(value):
+            return None if has_foreign_letters(text) else kiosk
     if (immediate := IMMEDIATE_PREFIX.match(value)) or "tutejsz" in value:
         if has_foreign_letters(text):
             return None
@@ -124,6 +148,25 @@ def parse(text: str) -> Proposal | None:
     if value.startswith(OUTCOME_STARTS) and (outcome := _light_outcome(value, text)):
         return outcome
     value = canonical_order(value)
+    if value.startswith("ustaw ") and (color := LIGHT_COLOR_REQUEST.fullmatch(value)):
+        if has_foreign_letters(text) or unsafe_for_fallback(value):
+            return None
+        target, inner_location = split_location(color[1])
+        if inner_location and color[3]:
+            return None
+        location = inner_location or color[3]
+        if mode := HA_COLORS.get(color[2]):
+            proposal = _target(Action.LIGHT_COLOR, target, location)
+            return replace(proposal, mode=mode) if proposal else None
+        kelvin = WHITE_KELVIN.get(color[2])
+        if kelvin is None:
+            written = color[2].split(" kelwin", 1)[0]
+            if re.fullmatch(r"[1-9] [0-9]{3}", written):
+                written = written.replace(" ", "")
+            if not written.isascii() or not written.isdecimal() or len(written) > 5:
+                return None
+            kelvin = int(written)
+        return _target(Action.LIGHT_WHITE, target, location, kelvin)
     # The last location marker leaves entity aliases like 'lampa przy stole' intact.
     value, location = split_location(value)
     value = HERE_WORDS.sub("", value)
@@ -136,6 +179,20 @@ def parse(text: str) -> Proposal | None:
         if numeric is not None:
             return Proposal(Action.SET_TEMPERATURE, "climate", location=location, value=numeric)
         return None
+    if mode := CLIMATE_MODES.get(value):
+        if has_foreign_letters(text):
+            return None
+        return Proposal(Action.HVAC_MODE, "climate", location=location, mode=mode)
+    if "lamele" in value:
+        if tilt_mode := TILT_MODES.get(value):
+            return None if has_foreign_letters(text) else Proposal(
+                Action.COVER_TILT, "cover_tilt", location=location, mode=tilt_mode,
+            )
+        if tilt := TILT_POSITION.fullmatch(value):
+            numeric = number(tilt[1])
+            return None if numeric is None or has_foreign_letters(text) else Proposal(
+                Action.COVER_TILT, "cover_tilt", location=location, mode="position", value=numeric,
+            )
     if match := re.fullmatch(rf"(?:{OPEN}|ustaw) (.+?) do polowy", value):
         if match[1] in COVERS | SINGLE_COVERS:
             return _target(Action.COVER_POSITION, match[1], location, 50)
@@ -151,6 +208,10 @@ def parse(text: str) -> Proposal | None:
             return _target(Action.COVER_POSITION, target, location, numeric)
         if target in FANS and verb == "ustaw":
             return _target(Action.FAN_SPEED, target, location, numeric)
+        if target in HUMIDITY_DEVICES and verb == "ustaw":
+            if has_foreign_letters(text):
+                return None
+            return _target(Action.HUMIDITY, target, location, numeric)
         if not re.fullmatch(OPEN, verb):
             return _target(Action.BRIGHTNESS, target, location, numeric)
         return None
@@ -169,6 +230,8 @@ def parse(text: str) -> Proposal | None:
         match = re.fullmatch(expression + r" (.+)", value)
         if match:
             if action in {Action.ON, Action.OFF}:
+                if match[1] in HUMIDITY_DEVICES and has_foreign_letters(text):
+                    return None
                 allow_indefinite = match[0].startswith(("zapal", "zaswiec"))
                 purpose = _purpose_light(match[1], action, location, allow_indefinite)
                 if purpose is not None:
@@ -315,7 +378,8 @@ def _classify_target(action, target, location, value):
             qualifier=qualifier,
             value=value,
             prefer_single_light=(
-                action == Action.ON and target == "swiatlo" and not (all_lights or qualifier)
+                (action == Action.ON or action in COLOR_ACTIONS)
+                and target == "swiatlo" and not (all_lights or qualifier)
             ),
         )
     if all_lights:
@@ -329,6 +393,8 @@ def _classify_target(action, target, location, value):
         return Proposal(action, kind, location=location, value=value)
     if target in FANS and action in {Action.ON, Action.OFF, Action.FAN_SPEED}:
         return Proposal(action, "fan", location=location, value=value)
+    if target in HUMIDITY_DEVICES and action in {Action.ON, Action.OFF, Action.HUMIDITY}:
+        return Proposal(action, HUMIDITY_DEVICES[target], location=location, value=value)
     return Proposal(
         action, "named", name=target, location=location, qualifier=qualifier, value=value
     )

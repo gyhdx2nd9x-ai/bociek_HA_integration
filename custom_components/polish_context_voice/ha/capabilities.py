@@ -9,17 +9,23 @@ from time import monotonic, perf_counter
 
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.homeassistant import exposed_entities
+from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.util import dt as dt_util
 
 from ..core.capabilities import READ_OPERATIONS, plan_capability, selected_entities
+from ..core.climate_presets import PRESET_NAMES, preset_options
+from ..core.communication import ACTION_FAILED_SPEECH
 from ..core.contacts import contact_speech
 from ..core.context.dialogue import classify_reply
 from ..core.engine import fingerprint
 from ..core.maintenance import maintenance_report
+from ..core.media_inputs import source_options
 from ..core.speech import temperature_speech
 from ..core.state_queries import light_state_speech
 from ..core.types import Call, Result
+from ..core.vacuum import VACUUM_ACTIONS, vacuum_state_speech
+from ..core.water_heater import water_temperature_speech
 from ..core.weather import (
     DRY_CONDITIONS,
     current_weather,
@@ -76,6 +82,8 @@ def read_calls(cap, plan, model):
 
 async def process(runtime, request, context, cap):
     started = perf_counter()
+    pending = runtime.pending_capabilities.get(request.session_key) if cap is None else None
+    domain = cap.domain if cap else pending.capability.domain if pending else ""
     try:
         result = await _process(runtime, request, context, cap)
     except Unauthorized:
@@ -91,13 +99,12 @@ async def process(runtime, request, context, cap):
         )
     except Exception:
         LOGGER.exception("Native capability failed")
-        result = Result(
-            "error",
-            unavailable_weather_speech(cap.operation, cap.kind)
-            if cap is not None and cap.domain == "weather"
-            else "Nie udało się obsłużyć tej funkcji HA. Sprawdź jej integrację.",
-            reason="native_capability_failed",
-        )
+        speech = "Nie udało się obsłużyć tej funkcji HA. Sprawdź jej integrację."
+        if cap is not None and cap.domain == "weather":
+            speech = unavailable_weather_speech(cap.operation, cap.kind)
+        elif domain in {"water_heater", "vacuum", "automation", "button"}:
+            speech = ACTION_FAILED_SPEECH
+        result = Result("error", speech, reason="native_capability_failed")
     result.route = "ha_native"
     result.conversation_id = request.conversation_id
     result.latency_ms = round((perf_counter() - started) * 1000, 3)
@@ -121,10 +128,24 @@ async def _process(runtime, request, context, cap):
         return Result("cancelled", "Anulowano.")
     user = await runtime.hass.auth.async_get_user(request.user_id) if request.user_id else None
     model = runtime.visible_model(user)
-    plan = plan_capability(cap, request, model)
+    native_clean = cap.operation == "vacuum_clean"
+    custom = cap.operation == "custom_command"
+
+    def build_plan(model):
+        if custom:
+            return runtime.custom_commands.plan(cap.name, request, model)
+        if native_clean:
+            from .vacuum_cleaning import plan_native_cleaning
+
+            return plan_native_cleaning(runtime.hass, cap, request, model)
+        return plan_capability(cap, request, model), ()
+
+    plan, detail = build_plan(model)
+    segments = detail if native_clean else ()
+    version = fingerprint(plan) + (detail,) if custom or native_clean else fingerprint(plan)
     if plan.status not in {"ready", "confirm"}:
         return plan
-    if confirmed and fingerprint(plan) != previous.fingerprint:
+    if confirmed and version != previous.fingerprint:
         return Result(
             "clarify", "Zmienił się plan lub uprawnienia. Powtórz polecenie.", reason="plan_changed"
         )
@@ -136,7 +157,7 @@ async def _process(runtime, request, context, cap):
     if plan.status == "confirm" and not confirmed:
         if len(pending) >= 512:
             pending.pop(next(iter(pending)))
-        pending[request.session_key] = PendingCapability(cap, fingerprint(plan), monotonic() + 30)
+        pending[request.session_key] = PendingCapability(cap, version, monotonic() + 30)
         return plan
     if cap.operation in READ_OPERATIONS:
         await _preflight_read(runtime.hass, plan.targets, request)
@@ -223,6 +244,45 @@ async def _process(runtime, request, context, cap):
                     area_ids=plan.area_ids,
                     area_names={identifier: area.name for identifier, area in model.areas.items()},
                 )
+            elif cap.operation == "vacuum_status":
+                state = runtime.hass.states.get(plan.targets[0])
+                plan.speech = (
+                    vacuum_state_speech(state.state)
+                    if state and state.state not in {"unknown", "unavailable"}
+                    else ACTION_FAILED_SPEECH
+                )
+            elif cap.operation == "media_inputs":
+                state = runtime.hass.states.get(plan.targets[0])
+                options = source_options(state.attributes) if state else ()
+                if cap.query == "current":
+                    source = state.attributes.get("source") if options else None
+                    plan.speech = (
+                        f"Wybrane wejście to {source}." if source in options
+                        else "Nie widzę aktualnego wejścia."
+                    )
+                else:
+                    plan.speech = (
+                        "Dostępne wejścia to " + ", ".join(options[:6]) + "."
+                        if options else "Odtwarzacz nie udostępnia wejść."
+                    )
+                    if len(options) > 6:
+                        plan.speech += f" Jest jeszcze {len(options) - 6}."
+            elif cap.operation == "climate_presets":
+                state = runtime.hass.states.get(plan.targets[0])
+                options = preset_options(state.attributes) if state else ()
+                if cap.query == "current":
+                    mode = state.attributes.get("preset_mode") if options else None
+                    plan.speech = (
+                        f"Ustawiony tryb to {PRESET_NAMES.get(mode, mode)}."
+                        if mode in options else "Nie widzę ustawionego presetu."
+                    )
+                elif options:
+                    names = ", ".join(PRESET_NAMES.get(mode, mode) for mode in options[:6])
+                    plan.speech = f"Dostępne tryby to {names}."
+                    if len(options) > 6:
+                        plan.speech += f" Jest jeszcze {len(options) - 6}."
+                else:
+                    plan.speech = "Termostat nie udostępnia presetów."
             else:
                 plan.speech = describe_states(cap, selected_entities(plan, model))
             if cap.operation == "weather":
@@ -235,8 +295,8 @@ async def _process(runtime, request, context, cap):
         return plan
     executor = HAExecutor(runtime.hass, context)
     await executor.preflight(plan.calls, request)
-    current = plan_capability(cap, request, runtime.visible_model(user))
-    if fingerprint(current) != fingerprint(plan):
+    current, current_detail = build_plan(runtime.visible_model(user))
+    if fingerprint(current) != fingerprint(plan) or current_detail != detail:
         return Result("clarify", "Zmienił się plan. Powtórz polecenie.", reason="plan_changed")
     call = plan.calls[0]
     if cap.operation == "ask":
@@ -259,13 +319,66 @@ async def _process(runtime, request, context, cap):
         plan.response_data = {"id": response.get("id"), "sentence": sentence}
         plan.status = "answered"
     else:
+        def check_routine():
+            fresh, fresh_detail = build_plan(runtime.visible_model(user))
+            if fingerprint(fresh) != fingerprint(plan) or fresh_detail != detail:
+                raise HomeAssistantError("Routine approval or state changed")
+
         async with asyncio.timeout(20):
-            await executor.execute(call, request)
+            if call.domain == "automation" and call.service == "trigger":
+                started = await _trigger_automation(
+                    runtime.hass, context, call, request, check_routine,
+                )
+                if not started:
+                    plan.status = "answered"
+                    plan.speech = "Automatyzacja się nie uruchomiła."
+                    plan.reason = "automation_not_started"
+                    return plan
+            elif custom or cap.operation == "routine":
+                await executor.execute(call, request, revalidate=check_routine)
+            elif segments:
+                from .vacuum_cleaning import area_segments
+
+                def check_segments():
+                    if area_segments(runtime.hass, plan.targets[0], plan.area_ids[0]) != segments:
+                        raise HomeAssistantError("Vacuum area mapping changed")
+
+                await executor.execute(call, request, revalidate=check_segments)
+            else:
+                await executor.execute(call, request)
         plan.status = "executed"
-        plan.speech = "Uruchomiono rutynę." if cap.operation == "routine" else "Gotowe."
+        if native_clean:
+            plan.speech = (
+                "Zaczynam sprzątać w wybranym pokoju." if segments else "Zaczynam sprzątać."
+            )
+        elif cap.operation == "vacuum_control":
+            plan.speech = VACUUM_ACTIONS[cap.query].success
+        elif call.domain == "automation" and call.service == "trigger":
+            plan.speech = "Automatyzacja ruszyła."
+        else:
+            plan.speech = "Gotowe."
     plan.completed = plan.targets
     plan.reason = ""
     return plan
+
+
+async def _trigger_automation(hass, context, call, request, revalidate):
+    """Distinguish service acceptance from a run that actually started."""
+    run = Context(user_id=request.user_id, parent_id=context.id if context else None)
+    started = False
+
+    @callback
+    def observe(event):
+        nonlocal started
+        if event.context.parent_id == run.id and event.data.get("entity_id") == call.entity_ids[0]:
+            started = True
+
+    unsubscribe = hass.bus.async_listen("automation_triggered", observe)
+    try:
+        await HAExecutor(hass, run).execute(call, request, revalidate=revalidate)
+        return started
+    finally:
+        unsubscribe()
 
 
 async def _preflight_read(hass, identifiers, request):
@@ -291,6 +404,8 @@ def describe_states(cap, entities):
     if cap.operation == "weather":
         entity = entities[0]
         return current_weather(entity.state, entity.attributes)
+    if cap.operation == "water_temperature":
+        return water_temperature_speech(entities[0].attributes, cap.query)
     if cap.operation == "sensor":
         entity = entities[0]
         try:

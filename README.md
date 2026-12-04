@@ -13,9 +13,13 @@ Możesz też powiedzieć „Odlicz dwie minuty”, zapytać „Czy gdzieś jest 
 okno?” lub „Jaka jest dziś pogoda?”. To, z czego możesz skorzystać, zależy
 od urządzeń i integracji dostępnych w Twoim HA.
 
+Własne polecenia dodasz w panelu **Bociek → Własne komendy**. „Czas na
+kolację” może przyciemnić lampę nad stołem albo uruchomić scenę.
+Zapisane frazy zostają w Home Assistant po aktualizacji Boćka.
+
 ## Instalacja
 
-W Home Assistant 2026.11.3 lub nowszym otwórz **Ustawienia → Marketplace → Dodaj z linku**
+W Home Assistant 2026.12 otwórz **Ustawienia → Marketplace → Dodaj z linku**
 i wklej adres repozytorium Boćka. Po instalacji uruchom ponownie HA,
 dodaj **HA Polish Context Voice** i wybierz go jako agenta rozmowy w polskim
 profilu Assist.
@@ -23,6 +27,10 @@ profilu Assist.
 [Instrukcja krok po kroku, instalacja ręczna i pierwsza próba](deployment/PIERWSZA-INSTALACJA.md).
 
 ## Rozwój
+
+[Własne komendy i próby wersji 0.10.0b33](deployment/TESTY-0.10.0b33.md).
+Ta wersja rozszerza też obsługę odkurzaczy, termostatów, odtwarzaczy
+i ekranów Kiosk Satellite.
 
 Najpierw dopracowujemy codzienne polecenia, wybór właściwego pokoju i krótkie
 odpowiedzi. Więcej kontekstu ma sens wtedy, gdy podstawy działają przewidywalnie.

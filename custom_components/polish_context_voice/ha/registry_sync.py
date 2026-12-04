@@ -10,14 +10,24 @@ from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers import label_registry as lr
 
 from ..core.home_model import Area, Entity, Floor, HomeModel
+from ..core.kiosk import CONTROLS, PROJECT, SELECT_CONTROLS
+from ..core.routines import state_available
 
 GUARDS = {"voice_block", "voice_exclude_all", "voice_confirm", "voice_high_risk"}
 STATE_ATTRIBUTES = {
     "entity_id",
     "supported_color_modes",
+    "min_color_temp_kelvin",
+    "max_color_temp_kelvin",
     "supported_features",
+    "current_tilt_position",
+    "open_tilt_position",
+    "closed_tilt_positions",
     "min_temp",
     "max_temp",
+    "hvac_modes",
+    "min_humidity",
+    "max_humidity",
     "temperature_unit",
     "unit_of_measurement",
     "device_class",
@@ -35,14 +45,28 @@ STATE_ATTRIBUTES = {
 }
 
 
-def state_attributes(hass, entity_id, state):
+def state_attributes(hass, entity_id, state, *, kiosk_select=False):
     attributes = (
         {key: value for key, value in state.attributes.items() if key in STATE_ATTRIBUTES}
         if state
         else {}
     )
+    if kiosk_select and state is not None:
+        attributes["options"] = state.attributes.get("options", ())
+    if state is not None and entity_id.startswith("media_player."):
+        attributes.update({
+            key: state.attributes[key] for key in ("source", "source_list")
+            if key in state.attributes
+        })
+    if state is not None and entity_id.startswith("water_heater."):
+        attributes["current_temperature"] = state.attributes.get("current_temperature")
     if entity_id.startswith("climate."):
         attributes["temperature_unit"] = hass.config.units.temperature_unit
+        if state is not None:
+            attributes.update({
+                key: state.attributes[key] for key in ("preset_mode", "preset_modes")
+                if key in state.attributes
+            })
     return attributes
 
 
@@ -56,7 +80,9 @@ def update_state(hass, cache, event):
     if current is None or state is None:
         cache.invalidate()
         return
-    attributes = state_attributes(hass, entity_id, state)
+    attributes = state_attributes(
+        hass, entity_id, state, kiosk_select=current.kiosk_control in SELECT_CONTROLS,
+    )
     if any(
         attributes.get(key) != current.attributes.get(key)
         for key in ("friendly_name", "device_class")
@@ -67,7 +93,7 @@ def update_state(hass, cache, event):
         replace(
             current,
             state=state.state,
-            available=state.state not in {"unknown", "unavailable"},
+            available=state_available(current.domain, state.state),
             attributes=attributes,
         )
     )
@@ -109,7 +135,16 @@ def snapshot(hass):
                 roles |= semantic(parent.labels) & GUARDS
         if area_id in area_map:
             roles |= area_map[area_id].labels & GUARDS
-        attrs = state_attributes(hass, entity_id, state)
+        kiosk_control = (
+            CONTROLS.get((entity_id.partition(".")[0], getattr(entry, "original_name", None)))
+            if device and getattr(entry, "platform", None) == "esphome"
+            and (getattr(device, "manufacturer", None), getattr(device, "model", None)) == PROJECT
+            else None
+        )
+        domain = entity_id.partition(".")[0]
+        attrs = state_attributes(
+            hass, entity_id, state, kiosk_select=kiosk_control in SELECT_CONTROLS,
+        )
         enabled = entry is None or entry.disabled_by is None
         entity = Entity(
             id=entity_id,
@@ -125,9 +160,7 @@ def snapshot(hass):
             or (entry.original_device_class if entry else None),
             exposed=enabled
             and exposed_entities.async_should_expose(hass, "conversation", entity_id),
-            available=enabled
-            and state is not None
-            and state.state not in {"unavailable", "unknown"},
+            available=enabled and state is not None and state_available(domain, state.state),
             state=state.state if state else "unavailable",
             attributes=attrs,
             device_id=entry.device_id if entry else None,
@@ -135,6 +168,7 @@ def snapshot(hass):
             platform=getattr(entry, "platform", None),
             config_entry_id=getattr(entry, "config_entry_id", None),
             unique_id=getattr(entry, "unique_id", None),
+            kiosk_control=kiosk_control,
         )
         entities.append(entity)
         if entity.domain == "assist_satellite" and enabled:

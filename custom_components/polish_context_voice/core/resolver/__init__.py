@@ -3,7 +3,10 @@
 from dataclasses import dataclass, replace
 
 from ..context import resolve_scope
+from ..cover_tilt import TILT_FEATURES
 from ..home_model.light_profiles import has_default_light, lights_for_command, matches_light_role
+from ..kiosk import control_call
+from ..light_color import COLOR_ACTIONS
 from ..nlu import LIGHTS, LIT_KINDS, SINGULAR
 from ..types import Action, Proposal
 
@@ -58,7 +61,61 @@ def named_matches(proposal, model):
     return set()
 
 
+def resolve_kiosk(proposal, request, model, selected_ids=()):
+    scope = resolve_scope(proposal, request, model)
+    if scope.error or len(scope.areas) > 1:
+        return Resolution(error=scope.error or "ambiguous_location")
+
+    controls = [e for e in model.entities.values() if e.kiosk_control]
+    source_device = request.device_id
+    if not scope.explicit and request.satellite_id:
+        satellite = model.entities.get(request.satellite_id)
+        if satellite and satellite.domain == "assist_satellite":
+            if source_device and satellite.device_id and source_device != satellite.device_id:
+                return Resolution(error="invalid_source_area")
+            source_device = satellite.device_id or source_device
+
+    if not scope.explicit and source_device and any(e.device_id == source_device for e in controls):
+        controls = [e for e in controls if e.device_id == source_device]
+        if area := model.devices.get(source_device):
+            scope = replace(scope, areas=(area,))
+    elif scope.areas:
+        controls = [e for e in controls if e.area_id == scope.areas[0]]
+    else:
+        return Resolution(error="missing_area")
+    targets = [e for e in controls if e.kiosk_control == proposal.kind]
+    if not targets:
+        return Resolution(area_ids=scope.areas, error="kiosk_missing")
+    if selected_ids:
+        targets = [e for e in targets if e.id in selected_ids]
+        if len(targets) != len(selected_ids):
+            return Resolution(area_ids=scope.areas, error="selection_changed")
+    if len(targets) > 1:
+        eligible = [
+            e for e in targets
+            if e.exposed and e.available and "voice_block" not in e.labels
+            and control_call(e, proposal)
+        ]
+        if len(eligible) != 1:
+            return Resolution(
+                area_ids=scope.areas,
+                error="ambiguous_target" if eligible else "kiosk_missing",
+                candidates=tuple(sorted(e.id for e in eligible)),
+            )
+        targets = eligible
+    target = targets[0]
+    if not target.exposed or "voice_block" in target.labels or target.members:
+        return Resolution(area_ids=scope.areas, error="ineligible_target")
+    if not target.available:
+        return Resolution(
+            area_ids=scope.areas, error="ineligible_target", target_unavailable=True,
+        )
+    return Resolution((target,), scope.areas)
+
+
 def resolve(proposal, request, model, selected_ids=(), *, trace=None, selected_leaves=()):
+    if proposal.action == Action.KIOSK:
+        return resolve_kiosk(proposal, request, model, selected_ids)
     scope = resolve_scope(proposal, request, model)
     if trace is not None:
         trace.proposal = proposal
@@ -76,6 +133,7 @@ def resolve(proposal, request, model, selected_ids=(), *, trace=None, selected_l
         return Resolution(error="missing_area")
     aggregate = proposal.kind not in {
         "named", "single_light", "sensor", "climate", "single_cover", "fan",
+        "humidifier", "dehumidifier", "cover_tilt",
     }
     visible = entities
     purpose_aliases = ()
@@ -143,12 +201,15 @@ def resolve(proposal, request, model, selected_ids=(), *, trace=None, selected_l
         entities = [e for e in entities if e.id in selected_ids]
     if len(entities) > 1 and not aggregate:
         primary = [e for e in entities if "voice_primary" in e.labels]
-        use_primary = proposal.kind in {"sensor", "climate"} or (
+        primary_kinds = {"sensor", "climate", "humidifier", "dehumidifier", "cover_tilt"}
+        use_primary = proposal.kind in primary_kinds or (
             len(scope.areas) == 1
-            and proposal.action in {Action.ON, Action.OFF}
-            and (proposal.kind == "single_light" or (
-                proposal.kind == "purpose_light" and not purpose_aliases
-            ))
+            and (
+                (proposal.kind == "single_light"
+                 and proposal.action in COLOR_ACTIONS | {Action.ON, Action.OFF})
+                or (proposal.kind == "purpose_light" and not purpose_aliases
+                    and proposal.action in {Action.ON, Action.OFF})
+            )
         )
         if use_primary and len(primary) == 1:
             entities = primary
@@ -177,7 +238,7 @@ def resolve(proposal, request, model, selected_ids=(), *, trace=None, selected_l
 def _single_light_fallback(model, visible, area):
     if has_default_light(model, area):
         return None, False
-    lights = [entity for entity in visible if entity.domain == "light"]
+    lights = [entity for entity in visible if entity.domain == "light" and not entity.kiosk_control]
     if len(lights) == 1:
         return lights[0], False
     primary = [entity for entity in lights if "voice_primary" in entity.labels]
@@ -190,10 +251,12 @@ def _select(proposal, model, entities, purpose_aliases):
     elif proposal.kind == "named":
         matches = named_matches(proposal, model)
         entities = [e for e in entities if e.id in matches]
+        if proposal.action in COLOR_ACTIONS:
+            entities = [e for e in entities if e.domain == "light" and not e.kiosk_control]
         if proposal.qualifier:
             entities = [e for e in entities if matches_light_role(e.labels, proposal.qualifier)]
     elif proposal.kind in {"all_lights", "all_lit_lights"}:
-        entities = [e for e in entities if e.domain == "light"]
+        entities = [e for e in entities if e.domain == "light" and not e.kiosk_control]
         if proposal.qualifier:
             entities = [e for e in entities if matches_light_role(e.labels, proposal.qualifier)]
     elif proposal.kind in {"light", "lit_lights", "purpose_light"}:
@@ -205,13 +268,25 @@ def _select(proposal, model, entities, purpose_aliases):
             if "voice_safe_all" in e.labels and e.domain in {"light", "switch", "media_player"}
         ]
     elif proposal.kind == "single_light":
-        entities = [e for e in entities if e.domain == "light"]
+        entities = [e for e in entities if e.domain == "light" and not e.kiosk_control]
     elif proposal.kind in {"cover", "single_cover"} and proposal.origin == "fast":
         entities = [
             e for e in entities if e.domain == "cover" and e.device_class in WINDOW_COVER_CLASSES
         ]
+    elif proposal.kind == "cover_tilt":
+        entities = [
+            e for e in entities if e.domain == "cover" and not e.members
+            and e.device_class in {None, "blind", "shutter"}
+            and isinstance(features := e.attributes.get("supported_features"), int)
+            and features & TILT_FEATURES
+        ]
     elif proposal.kind == "sensor":
         entities = [e for e in entities if e.domain == "sensor" and e.device_class == "temperature"]
+    elif proposal.kind in {"humidifier", "dehumidifier"}:
+        entities = [
+            e for e in entities if e.domain == "humidifier"
+            and (e.device_class or "humidifier") == proposal.kind
+        ]
     else:
         entities = [e for e in entities if e.domain == proposal.kind]
     return entities

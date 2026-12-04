@@ -1,4 +1,4 @@
-"""Real HA 2026.10 timer intents and event lifecycle, with simulated receivers."""
+"""Native HA timer intents and event lifecycle, with simulated receivers."""
 
 import asyncio
 from dataclasses import replace
@@ -103,7 +103,7 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
             success(completed)
             assert not completed["continue_conversation"]
             assert next(iter(manager.timers.values())).seconds == 120
-            manager.cancel_timer(next(iter(manager.timers)))
+            await manager.async_cancel_timer(next(iter(manager.timers)))
             await hass.async_block_till_done()
             assert not manager.timers
             assert [event[0] for event in events] == [
@@ -152,7 +152,7 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
             timer = next(iter(manager.timers.values()))
             assert timer.seconds == 120 and timer.device_id == device_id
             assert events[start_events:] == [(TimerEventType.STARTED, timer.id, device_id)]
-            manager.cancel_timer(timer.id)
+            await manager.async_cancel_timer(timer.id)
 
         with case(report, "timer_natural_composite_named_and_no_claim_on_preview_error"):
             result = await voice("odlicz minutę i trzydzieści sekund")
@@ -161,12 +161,12 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
             ), result
             timer = next(iter(manager.timers.values()))
             assert timer.seconds == 90
-            manager.cancel_timer(timer.id)
+            await manager.async_cancel_timer(timer.id)
             result = await voice("ustaw minutnik na 2 minuty o nazwie herbata")
             assert result["response"]["speech"]["plain"]["speech"] == "Odliczam dwie minuty."
             timer = next(iter(manager.timers.values()))
             assert timer.name == "herbata" and timer.seconds == 120
-            manager.cancel_timer(timer.id)
+            await manager.async_cancel_timer(timer.id)
             result = await preview("Odlicz dwie minuty")
             assert "Odliczam" not in result["speech"] and not manager.timers
             result = await voice("odlicz zero sekund")
@@ -229,7 +229,7 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
             repeated = await voice("potwierdzam minutnik", conversation_id=conversation_id)
             assert repeated["response"]["response_type"] == "error", repeated
             assert len(manager.timers) == 1
-            manager.cancel_timer(timer.id)
+            await manager.async_cancel_timer(timer.id)
 
         with case(report, "timer_background_cancel_expiry_interruption_and_source_isolation"):
             for mode in ("cancel", "expire", "unrelated", "source", "plan"):
@@ -310,7 +310,7 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
                 assert events[start_events:] == [(TimerEventType.STARTED, timer.id, device_id)]
                 await voice(reply, conversation_id=cid)
                 assert len(manager.timers) == 1 and len(events) == start_events + 1
-                manager.cancel_timer(timer.id)
+                await manager.async_cancel_timer(timer.id)
 
         with case(report, "timer_short_rejection_discards_proposal_not_running_timer"):
             success(await voice("odlicz dziesięć minut"))
@@ -427,7 +427,7 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
                     assert runtime.pending_timers[key] is proposal
             success(await voice("Tak", conversation_id=cid))
             assert len(manager.timers) == 1
-            manager.cancel_timer(next(iter(manager.timers)))
+            await manager.async_cancel_timer(next(iter(manager.timers)))
 
         with case(report, "timer_named_multiple_cancel_all_and_preserve_lights"):
             success(await voice("ustaw minutnik na 2 minuty o nazwie herbata"))
@@ -442,5 +442,5 @@ async def exercise_timers(hass, fixture, client, agent, report, case):
             assert before == {s.entity_id: s.state for s in hass.states.async_all("light")}
     finally:
         for timer in list(manager.timers.values()):
-            manager.cancel_timer(timer.id)
+            await manager.async_cancel_timer(timer.id)
         unsubscribe()

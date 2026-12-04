@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from ..routines import ROUTINE_SERVICES
+
 
 @dataclass(frozen=True)
 class Role:
@@ -33,17 +35,17 @@ CATALOG = {
     ),
     "voice_primary": Role(
         "Preferowany odczyt / cel",
-        "Wybiera lampę na ogólne „włącz lampę” lub domyślny cel odczytu.",
+        "Wybiera preferowane urządzenie w pokoju lub domyślne źródło odczytu.",
         frozenset(
             {"light", "sensor", "binary_sensor", "climate", "weather", "calendar", "todo",
-             "media_player"}
+             "media_player", "humidifier", "vacuum", "water_heater"}
         ),
     ),
     "voice_shopping": Role("Lista zakupów", "Domyślna lista zakupów.", frozenset({"todo"})),
     "voice_routine": Role(
         "Rutyna głosowa",
-        "Dopuszcza scenę/skrypt po potwierdzeniu. Skrypt może sterować całym domem.",
-        frozenset({"script", "scene"}),
+        "Dopuszcza scenę, skrypt, automatyzację lub przycisk po potwierdzeniu.",
+        frozenset(ROUTINE_SERVICES),
     ),
     "voice_announce": Role(
         "Odbiorca komunikatów",
